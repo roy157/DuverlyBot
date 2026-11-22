@@ -94,7 +94,10 @@ TXT_FRANCHESCO = "FRANCHESCO"
 TXT_FRIURUS    = "FRIURUS"   # grupo "FRIURUS DATA" (se ignora el emoji del nombre)
 # Proveedores que funcionan igual que Franchesco (mismos comandos y mismo filtrado)
 MOTORES_TIPO_FRANCHESCO = ["FRANCHESCO", "FRIURUS DATA"]
-TXT_GHOSTOPS   = "DF VIP"
+# --- DF VIP DESACTIVADO TEMPORALMENTE (no está funcionando) ---
+# Para activarlo: quita el "#" de la primera línea y borra la línea "= None".
+# TXT_GHOSTOPS   = "DF VIP"
+TXT_GHOSTOPS   = None
 TXT_KIMICO     = "KIMICO DOX"  # nombre EXACTO del grupo/chat (sin contener texto extra)
 TXT_XSDOX      = "XS DOX VIP"  # nombre EXACTO del grupo/chat (sin contener texto extra)
 # Proveedores que funcionan igual que Kimico (mismos comandos y mismo filtrado)
@@ -172,7 +175,7 @@ async def mapear_motores_por_id():
                 id_friurus = dialog.id
                 print(f"🎯 ID Friurus Data Fijado: {id_friurus} ({dialog.name})")
 
-            elif TXT_GHOSTOPS in nombre_chat_upper and not entidad_ghostops:
+            elif TXT_GHOSTOPS and TXT_GHOSTOPS in nombre_chat_upper and not entidad_ghostops:
                 entidad_ghostops = dialog.input_entity
                 id_ghostops = dialog.id
                 print(f"🎯 ID DF VIP [GRUPO 08] Fijado: {id_ghostops} ({dialog.name})")
@@ -259,6 +262,19 @@ async def timeout_seguridad_operacion(clave_operacion, segundos=90):
         print(f"⏱️ [TIME-OUT] Forzando liberación de [{clave_operacion}] ({segundos}s).")
         liberar_operacion_de_memoria(clave_operacion)
 
+def motor_activo(nombre_motor):
+    """False si el grupo está desactivado o no se encontró al arrancar:
+    así la operación no se queda esperando una respuesta que nunca llegará."""
+    entidades = {
+        "DF VIP": entidad_ghostops,
+        "FRANCHESCO": entidad_franchesco,
+        "FRIURUS DATA": entidad_friurus,
+        "NORTH DATA": entidad_north_bot,
+        "KIMICO": entidad_kimico,
+        "XS DOX VIP": entidad_xsdox,
+    }
+    return entidades.get(nombre_motor, True) is not None
+
 def verificar_y_marcar_respuesta(clave_operacion, motor):
     global control_operaciones
     if clave_operacion not in control_operaciones:
@@ -268,7 +284,8 @@ def verificar_y_marcar_respuesta(clave_operacion, motor):
         control_operaciones[clave_operacion]["motores"][motor] = True
         print(f"📊 [PROGRESO {clave_operacion}]: {motor} -> ✅ REGISTRADO.")
 
-    if all(control_operaciones[clave_operacion]["motores"].values()):
+    motores = control_operaciones[clave_operacion]["motores"]
+    if all(listo or not motor_activo(nombre) for nombre, listo in motores.items()):
         liberar_operacion_de_memoria(clave_operacion)
 
 # =====================================================================
@@ -298,6 +315,8 @@ def recibir_orden_docs(message):
         if loop_principal:
             asyncio.run_coroutine_threadsafe(client.send_message(entidad_ghostops, f"/PARTIDAV {placa}"), loop_principal)
             asyncio.run_coroutine_threadsafe(timeout_seguridad_operacion(clave_operacion, 90), loop_principal)
+    else:
+        bot.reply_to(message, "⚠️ /partida no está disponible por el momento (DF VIP desactivado). Prueba con /partida2 " + placa)
 
 @bot.message_handler(commands=['placa'])
 def recibir_orden_imagenes(message):
