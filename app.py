@@ -94,7 +94,7 @@ TXT_FRANCHESCO = "FRANCHESCO"
 TXT_FRIURUS    = "FRIURUS"   # grupo "FRIURUS DATA" (se ignora el emoji del nombre)
 # Proveedores que funcionan igual que Franchesco (mismos comandos y mismo filtrado)
 MOTORES_TIPO_FRANCHESCO = ["FRANCHESCO", "FRIURUS DATA"]
-TXT_GHOSTOPS   = "DF V1p"
+TXT_GHOSTOPS   = "DF VIP"
 TXT_KIMICO     = "KIMICO DOX"  # nombre EXACTO del grupo/chat (sin contener texto extra)
 TXT_XSDOX      = "XS DOX VIP"  # nombre EXACTO del grupo/chat (sin contener texto extra)
 # Proveedores que funcionan igual que Kimico (mismos comandos y mismo filtrado)
@@ -362,10 +362,11 @@ def recibir_orden_tive_global(message):
     if entidad_ghostops:
         asyncio.run_coroutine_threadsafe(client.send_message(entidad_ghostops, f"/tive {placa}"), loop_principal)
 
-    # Kimico y XS DOX VIP: /pla (datos de la placa) + /tive (PDF de la TIVE)
+    # Kimico y XS DOX VIP: /tive (PDF de la TIVE)
     for entidad_k in (entidad_kimico, entidad_xsdox):
         if entidad_k:
-            asyncio.run_coroutine_threadsafe(client.send_message(entidad_k, f"/pla {placa}"), loop_principal)
+            # --- /pla DESACTIVADO TEMPORALMENTE (no está funcionando) ---
+            # asyncio.run_coroutine_threadsafe(client.send_message(entidad_k, f"/pla {placa}"), loop_principal)
             asyncio.run_coroutine_threadsafe(client.send_message(entidad_k, f"/tive {placa}"), loop_principal)
 
     if entidad_north_bot:
@@ -1079,10 +1080,10 @@ async def main():
                         try: bot.delete_message(msg_carga.chat.id, msg_carga.message_id)
                         except Exception: pass
                     bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n❌ No se encontró información.", parse_mode="HTML")
-                    # En /tive se envían 2 comandos (/pla y /tive): no se cierra
-                    # con el primer texto; se espera el PDF o el time-out de 90s.
-                    if comando_origen != "TIVE":
-                        verificar_y_marcar_respuesta(op_encontrada, origen_texto)
+                    # Mientras /pla esté desactivado, en /tive solo se envía un
+                    # comando, así que el error de Kimico sí cierra su parte.
+                    # (Si se reactiva /pla, volver a poner: if comando_origen != "TIVE":)
+                    verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                     return
 
                 texto_original = normalizar_unicode(event.message.text)
