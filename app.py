@@ -141,6 +141,46 @@ def filtrar_campos_plat(texto):
             salida.append(f"· {campo} : <code>{valor}</code>{extra}")
     return "\n".join(salida), datos
 
+_SEPARADOR = r'(?:[\u2190-\u21ff\u2794\u2798-\u27be]|->|=>|\s:\s)'
+
+def resultado_copiable(texto):
+    """Devuelve la respuesta completa de /plat de Franchesco con cada valor en
+    <code> (se copia con un toque), sin su estado de cuenta. Es una lista de
+    mensajes: Telegram admite 4096 letras y 100 formatos en cada uno."""
+    texto = unicodedata.normalize('NFC', texto)
+    lineas = []
+    for linea in texto.split('\n'):
+        linea = linea.strip()
+        plana = re.sub(r'[\u0300-\u036f]', '', unicodedata.normalize('NFD', linea)).upper()
+        if "ESTADO DE CUENTA" in plana:
+            break
+        if re.match(r'^\W*(CREDITOS|USUARIO|CONSULTADO POR)\b', plana):
+            continue
+        if linea.startswith(("[#", "#")):  # título: "[#BOT] ➾ VEHICULO FULL DATOS"
+            lineas.append(f"<b>{html.escape(re.split(_SEPARADOR, linea, maxsplit=1)[-1].strip())}</b>")
+            continue
+        # Una línea puede traer dos datos: "AÑO ➾ 2022 - N° T ➾ 01530332"
+        pares = []
+        for par in re.split(r'\s+[-|]\s+(?=[^\u2190-\u21ff\u2794\u2798-\u27be:]{1,25}' + _SEPARADOR + ')', linea):
+            partes = re.split(r'\s*' + _SEPARADOR + r'\s*', par, maxsplit=1)
+            if len(partes) == 2 and partes[0].strip():
+                valor = partes[1].strip()
+                pares.append(f"{html.escape(partes[0].strip())} ➾ " + (f"<code>{html.escape(valor)}</code>" if valor else ""))
+            else:
+                par = html.escape(par)
+                pares.append(f"<b>{par}</b>" if par.startswith("[") else par)
+        lineas.append(" - ".join(pares))
+
+    mensajes, actual = [], ""
+    for linea in re.sub(r'\n{3,}', '\n\n', "\n".join(lineas)).strip().split('\n'):
+        junto = f"{actual}\n{linea}"
+        if actual and (len(junto) > 3600 or junto.count("</") > 90):
+            mensajes.append(actual.strip())
+            junto = linea
+        actual = junto
+    mensajes.append(actual.strip())
+    return [m for m in mensajes if m]
+
 TXT_FRANCHESCO = "FRANCHESCO"
 TXT_FRIURUS    = "FRIURUS"   # grupo "FRIURUS DATA" (se ignora el emoji del nombre)
 # Proveedores que funcionan igual que Franchesco (mismos comandos y mismo filtrado)
@@ -306,6 +346,88 @@ def procesar_plat_friurus(clave_operacion, op_data, texto):
     if cerrar and control_operaciones.get(clave_operacion) is op_data:
         verificar_y_marcar_respuesta(clave_operacion, "FRIURUS PLA")
 
+async def procesar_respuesta_placa(clave_operacion, op_data, motor, mensaje):
+    """Respuestas del comando /placa: de Friurus (/pla) se entrega solo la
+    imagen del resultado; de Franchesco (/plat), sus datos en texto o su imagen.
+    Los mensajes e imágenes de "cargando" no se envían."""
+    if op_data["motores"][motor]:
+        return  # ya se entregó
+
+    def cerrar():
+        if control_operaciones.get(clave_operacion) is op_data:
+            verificar_y_marcar_respuesta(clave_operacion, motor)
+
+    def enviar_texto(cuerpo):
+        bot.send_message(op_data["chat_id"], f"📢 <b>Respuesta de [{motor}]:</b>\n🏁 Placa: <code>{op_data['placa']}</code>\n\n{cuerpo}", parse_mode="HTML")
+
+    documento = mensaje.document
+    tipo = (documento.mime_type or "") if documento else ""
+    es_imagen = bool(mensaje.photo) or tipo.startswith("image/")
+    original = normalizar_unicode(mensaje.message or "").strip()
+    texto = original.upper()
+    datos = filtrar_campos_plat(original)[1]
+    carga = ["CARGANDO", "BUSCANDO", "PROCESANDO", "ESPERE", "ESPERA", "CONSULTANDO", "UN MOMENTO", "OBTENIENDO", "SOLICITUD RECIBIDA"]
+    es_carga = not datos and any(p in texto for p in carga)
+
+    if "ANTI-SPAM" in texto:
+        enviar_texto("⏳ Anti-Spam activo: no entregó el resultado. Espera unos segundos y vuelve a consultar.")
+        return cerrar()
+    if not datos and any(p in texto for p in PALABRAS_SIN_TIVE):
+        enviar_texto("❌ No se encontró información.")
+        return cerrar()
+
+    if not es_imagen:
+        if motor != "FRANCHESCO" or not texto or es_carga:
+            return
+        partes = resultado_copiable(original)
+        if partes and partes[0] not in op_data["textos_enviados"]:
+            op_data["textos_enviados"].add(partes[0])
+            op_data["entregados"].add(motor)
+            for parte in partes:
+                enviar_texto(parte)
+        # Si no trae datos conocidos, se sigue esperando el resultado
+        return cerrar() if datos else None
+
+    fotos = op_data["fotos"]
+    es_primera = not fotos.get(motor)
+    fotos[motor] = fotos.get(motor, 0) + 1
+    if es_carga:
+        return
+    if es_primera and not datos:
+        # Puede ser la de "cargando": se espera por si llega el resultado
+        await asyncio.sleep(10)
+        if fotos[motor] > 1 or op_data["motores"][motor]:
+            return
+
+    titulo = f"📸 <b>Placa ({motor}):</b> <code>{op_data['placa']}</code>"
+    try:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as carpeta:
+            ruta = await mensaje.download_media(file=os.path.join(carpeta, f"{op_data['placa']}.jpg"))
+            with open(ruta, 'rb') as foto:
+                bot.send_photo(op_data["chat_id"], foto, caption=titulo, parse_mode="HTML")
+        op_data["entregados"].add(motor)
+        if motor == "FRANCHESCO" and datos:
+            for parte in resultado_copiable(original):
+                enviar_texto(parte)
+    except Exception as e:
+        print(f"❌ Error al enviar la imagen de {motor}: {e}")
+        return
+
+    # Si fue la primera y sin datos, se sigue atento por si la segunda llega tarde
+    if datos or not es_primera:
+        cerrar()
+
+def avisar_placa_sin_respuesta(op_data):
+    """Al cerrar un /placa, avisa qué proveedores no entregaron nada."""
+    lineas = [f"⚠️ <b>{motor}</b>: no envió el resultado" for motor, listo in op_data["motores"].items()
+              if not listo and motor not in op_data["entregados"] and motor_activo(motor)]
+    if not lineas:
+        return
+    try:
+        bot.send_message(op_data["chat_id"], f"📢 <b>Sin respuesta</b>\n🏁 Placa: <code>{op_data['placa']}</code>\n\n" + "\n".join(lineas), parse_mode="HTML")
+    except Exception as e:
+        print(f"⚠️ No se pudo enviar el aviso de /placa sin respuesta: {e}")
+
 async def enviar_consulta(op_data, motor, entidad, texto):
     """Envía el comando al proveedor y guarda el id del mensaje, para
     reconocer sus respuestas aunque no mencionen la placa. Devuelve ese id,
@@ -415,6 +537,8 @@ def liberar_operacion_de_memoria(clave_operacion):
             avisar_proveedores_sin_tive(op_data)
         elif op_data["origen"] == "RQ":
             avisar_rq_sin_respuesta(op_data)
+        elif op_data["origen"] == "PLACA":
+            avisar_placa_sin_respuesta(op_data)
         print(f"🧹 [MEMORIA] Operación [{clave_operacion}] liberada.")
 
     if clave_operacion in pdf_recibido_por_operacion:
@@ -479,30 +603,50 @@ def verificar_y_marcar_respuesta(clave_operacion, motor):
 # --- SECCIÓN DE COMANDOS ---
 # =====================================================================
 
+def leer_placa(partes):
+    """Placa escrita después del comando, sin guiones, espacios ni otros signos:
+    aks-547, AKS–547 (guion largo del celular), aks 547 y aks - 547 dan AKS547.
+    Devuelve "" si no se escribió ninguna."""
+    placa = ""
+    for parte in partes[1:]:
+        placa += re.sub(r"[^A-Z0-9]", "", parte.upper())
+        if len(placa) >= 6:  # ya está completa: lo que siga no es de la placa
+            break
+    return placa
+
 @bot.message_handler(commands=['placa'])
 def recibir_orden_imagenes(message):
-    global chat_id_hugo, entidad_north_bot, loop_principal, control_operaciones
+    global chat_id_hugo, loop_principal, control_operaciones
     chat_id_hugo = message.chat.id
     texto = message.text.split()
-    if len(texto) < 2:
+    placa = leer_placa(texto)
+    if not placa:
         bot.reply_to(message, "❌ Envía la placa. Ejemplo: /placa CAJ270")
         return
 
-    placa = texto[1].upper().strip().replace("-", "").replace(" ", "")
     clave_operacion = f"{placa}_PLACA"
 
-    if entidad_north_bot:
-        msg_carga = bot.reply_to(message, f"📸 Consultando en NORTH DATA para {placa}...")
-        control_operaciones[clave_operacion] = {
-            "placa": placa,
-            "origen": "PLACA",
-            "msg_carga": msg_carga,
-            "fotos_north": 0,
-            "motores": {"NORTH DATA": False}
-        }
-        if loop_principal:
-            asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "NORTH DATA", entidad_north_bot, f"/pla {placa}"), loop_principal)
-            asyncio.run_coroutine_threadsafe(timeout_seguridad_operacion(clave_operacion, 90), loop_principal)
+    if not entidad_franchesco and not entidad_friurus:
+        bot.reply_to(message, "❌ No hay proveedores conectados para /placa.")
+        return
+
+    msg_carga = bot.reply_to(message, f"📸 Consultando la placa {placa}...")
+    if not loop_principal: return
+    control_operaciones[clave_operacion] = {
+        "placa": placa,
+        "origen": "PLACA",
+        "chat_id": message.chat.id,
+        "msg_carga": msg_carga,
+        "fotos": {},                 # imágenes recibidas por proveedor
+        "entregados": set(),         # proveedores que ya dieron algún resultado
+        "textos_enviados": set(),
+        "motores": {"FRANCHESCO": False, "FRIURUS DATA": False}
+    }
+    if entidad_franchesco:
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "FRANCHESCO", entidad_franchesco, f"/plat {placa}"), loop_principal)
+    if entidad_friurus:
+        asyncio.run_coroutine_threadsafe(enviar_consulta(control_operaciones[clave_operacion], "FRIURUS DATA", entidad_friurus, f"/pla {placa}"), loop_principal)
+    asyncio.run_coroutine_threadsafe(timeout_seguridad_operacion(clave_operacion, 90), loop_principal)
 
 @bot.message_handler(commands=['tive'])
 def recibir_orden_tive_global(message):
@@ -511,11 +655,11 @@ def recibir_orden_tive_global(message):
 
     chat_id_hugo = message.chat.id
     texto = message.text.split()
-    if len(texto) < 2:
+    placa = leer_placa(texto)
+    if not placa:
         bot.reply_to(message, "❌ Envía la placa. Ejemplo: /tive CAJ270")
         return
 
-    placa = texto[1].upper().strip().replace("-", "").replace(" ", "")
     clave_operacion = f"{placa}_TIVE"
     msg_carga = bot.reply_to(message, f"⚡ ¡Ráfaga /tive activada para {placa}!\nDisparando consultas a los proveedores...")
 
@@ -561,11 +705,11 @@ def recibir_orden_boleta_global(message):
 
     chat_id_hugo = message.chat.id
     texto = message.text.split()
-    if len(texto) < 2:
+    placa = leer_placa(texto)
+    if not placa:
         bot.reply_to(message, "❌ Envía la placa. Ejemplo: /boleta CAJ270")
         return
 
-    placa = texto[1].upper().strip().replace("-", "").replace(" ", "")
     clave_operacion = f"{placa}_BOLETA"
     msg_carga = None
     try:
@@ -668,6 +812,7 @@ def recibir_orden_nombre_global(message):
     control_operaciones[clave_operacion] = {
         "placa": "".join(palabras),
         "origen": "NOMBRE",
+        "nombre": " ".join(palabras),
         "msg_carga": msg_carga,
         "motores": {
             "DF VIP": False,
@@ -692,11 +837,11 @@ def recibir_orden_denuncias_global(message):
 
     chat_id_hugo = message.chat.id
     texto = message.text.split()
-    if len(texto) < 2:
+    placa = leer_placa(texto)
+    if not placa:
         bot.reply_to(message, "❌ Envía la placa. Ejemplo: /denuncias CAJ270")
         return
 
-    placa = texto[1].upper().strip().replace("-", "").replace(" ", "")
     clave_operacion = f"{placa}_DENUNCIAS"
     msg_carga = None
     try:
@@ -732,11 +877,11 @@ def recibir_orden_rq_global(message):
 
     chat_id_hugo = message.chat.id
     texto = message.text.split()
-    if len(texto) < 2:
+    placa = leer_placa(texto)
+    if not placa:
         bot.reply_to(message, "❌ Envía la placa. Ejemplo: /rq CAJ270")
         return
 
-    placa = texto[1].upper().strip().replace("-", "").replace(" ", "")
     clave_operacion = f"{placa}_RQ"
     msg_carga = None
     try:
@@ -815,11 +960,11 @@ def ftp_pedir_pdf(tipo, placa):
 
 def _procesar_ftp(message, tipo, comando, titulo):
     texto = message.text.split()
-    if len(texto) < 2:
+    placa = leer_placa(texto)
+    if not placa:
         bot.reply_to(message, f"❌ Envía la placa. Ejemplo: /{comando} CAJ270")
         return
 
-    placa = texto[1].upper().strip().replace("-", "").replace(" ", "")
     iniciar_consulta_ftp(message.chat.id, message.message_id, tipo, placa, titulo)
 
 def iniciar_consulta_ftp(chat_id, message_id, tipo, placa, titulo, aviso=""):
@@ -908,7 +1053,7 @@ def responder_clicks_botones(call):
             "1️⃣ <b>PARTIDA SUNARP COMPLETA (PDF)</b>\n"
             "• Comando: /partida [placa]\n"
             "• Ejemplo: /partida CAJ270\n\n"
-            "2️⃣ <b>CONSULTA PLACA (FRANCHESCO)</b>\n"
+            "2️⃣ <b>CONSULTA PLACA (FRIURUS Y FRANCHESCO)</b>\n"
             "• Comando: /placa [placa]\n"
             "• Ejemplo: /placa CAJ270\n\n"
             "3️⃣ <b>BUSQUEDA TIVE EN BOTS</b>\n"
@@ -1036,6 +1181,11 @@ async def main():
 
         if origen_texto == "DESCONOCIDO": return
 
+        # Los comandos escritos en el grupo (los de este bot o los de otra
+        # persona) no son respuestas del proveedor.
+        if getattr(event.message, "out", False) or (not event.message.media and (event.message.text or "").lstrip().startswith("/")):
+            return
+
         op_encontrada = None
         placa_detectada = None
         texto_a_buscar = ""
@@ -1128,6 +1278,23 @@ async def main():
         if op_actual and id_album:
             op_actual.setdefault("albumes", set()).add((origen_texto, id_album))
 
+        # Qué se consultó, para el encabezado de cada respuesta
+        if op_actual["origen"] == "NOMBRE":
+            encabezado = f"👤 Nombre: <code>{html.escape(op_actual['nombre'])}</code>"
+        elif op_actual["origen"] == "PARTIDADNI":
+            encabezado = f"👤 DNI: <code>{placa_detectada}</code>"
+        else:
+            encabezado = f"🏁 Placa/Partida: <code>{placa_detectada}</code>"
+
+        # Comando /placa: Friurus (/pla) y Franchesco (/plat)
+        if op_actual["origen"] == "PLACA":
+            propios = op_actual.get("ids_enviados", {}).get(origen_texto, ())
+            placa_en_texto = op_actual["placa"] in re.sub(r"[^A-Z0-9]", "", texto_a_buscar)
+            # Una respuesta dirigida a otra persona del grupo no cuenta
+            if placa_en_texto or not id_respondido or id_respondido in propios:
+                await procesar_respuesta_placa(op_encontrada, op_actual, origen_texto, event.message)
+            return
+
         # Datos de /plat en Friurus (durante /tive)
         documento = event.message.document
         es_pdf = documento and not (documento.mime_type or "").startswith(("video/", "image/"))
@@ -1199,8 +1366,7 @@ async def main():
             docs = op_actual.setdefault("docs", {})
             docs[origen_texto] = docs.get(origen_texto, 0) + 1
 
-            tipo_identificador = "👤 DNI" if op_actual["origen"] == "PARTIDADNI" else "🏁 Placa/Partida"
-            caption_personalizado = f"📄 <b>Resultado ({origen_texto}):</b>\n{tipo_identificador}: <code>{placa_detectada}</code>"
+            caption_personalizado = f"📄 <b>Resultado ({origen_texto}):</b>\n{encabezado}"
             chat_destino = op_actual.get("chat_id", chat_id_hugo)
 
             # Carpeta propia por archivo: varios PDF pueden llamarse igual
@@ -1244,7 +1410,7 @@ async def main():
                         except Exception: pass
 
                     reporte_np = caption_proveedor.strip() or "⚠️ Sin resultados."
-                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n{reporte_np}", parse_mode="HTML")
+                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n{encabezado}\n\n{reporte_np}", parse_mode="HTML")
                     verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                 return
 
@@ -1261,7 +1427,7 @@ async def main():
                 # Solo una foto de "no se encontró" cierra su parte; las demás
                 # (ej. "cargando") no, porque sus PDF pueden estar por llegar.
                 if any(err in caption_normalizada for err in PALABRAS_SIN_TIVE):
-                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n❌ No se encontró información.", parse_mode="HTML")
+                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n{encabezado}\n\n❌ No se encontró información.", parse_mode="HTML")
                     if origen_texto not in op_actual.get("docs", {}):
                         verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                 return
@@ -1314,7 +1480,7 @@ async def main():
                             try: bot.delete_message(msg_carga.chat.id, msg_carga.message_id)
                             except Exception: pass
 
-                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n❌ No se encontró información.", parse_mode="HTML")
+                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n{encabezado}\n\n❌ No se encontró información.", parse_mode="HTML")
                     if motor_respuesta in op_actual.get("docs", {}):
                         return  # ya mandó algún PDF: se cierra solo cuando deje de enviar
                     verificar_y_marcar_respuesta(op_encontrada, motor_respuesta)
@@ -1369,7 +1535,7 @@ async def main():
                         lineas = [l for l in texto_original.split('\n') if "CONSULTADO POR" not in l.upper() and "CREDITOS" not in l.upper()]
                         reporte_recortado = "\n".join(lineas).strip() or texto_original.strip()
 
-                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n{reporte_recortado}", parse_mode="HTML")
+                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n{encabezado}\n\n{reporte_recortado}", parse_mode="HTML")
 
                     verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                     return
@@ -1400,7 +1566,7 @@ async def main():
                     if msg_carga:
                         try: bot.delete_message(msg_carga.chat.id, msg_carga.message_id)
                         except Exception: pass
-                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n❌ No se encontró información.", parse_mode="HTML")
+                    bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n{encabezado}\n\n❌ No se encontró información.", parse_mode="HTML")
                     verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                     return
 
@@ -1414,7 +1580,7 @@ async def main():
                     try: bot.delete_message(msg_carga.chat.id, msg_carga.message_id)
                     except Exception: pass
 
-                bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n{campos_filtrados}", parse_mode="HTML")
+                bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n{encabezado}\n\n{campos_filtrados}", parse_mode="HTML")
                 if comando_origen != "TIVE":
                     verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                 return
@@ -1422,12 +1588,21 @@ async def main():
             texto_original = normalizar_unicode(event.message.text)
             lineas_limpias = []
             for linea in texto_original.split('\n'):
-                if "CONSULTADO POR" in linea.upper() or "CREDITOS" in linea.upper(): break
+                linea_plana = re.sub(r'[\u0300-\u036f]', '', linea).upper()  # sin tildes
+                if "CONSULTADO POR" in linea_plana or "CREDITOS" in linea_plana: break
+                # Publicidad y avisos del proveedor que no son parte del resultado
+                if comando_origen in ["NOMBRE", "PARTIDADNI"] and any(p in linea_plana for p in ["PREVISUALIZAR", "ANTES DE USAR /DNI", "ESTADO DE CUENTA"]):
+                    continue
                 linea_procesada = linea.replace("`", "").replace("**", "").replace("__", "").replace("*", "").replace("[", "").replace("]", "")
                 linea_procesada = re.sub(r'(=&gt;|&gt;|⇒|=>|->|➾)', ':', linea_procesada)
                 lineas_limpias.append(linea_procesada)
 
             reporte_recortado = "\n".join(lineas_limpias).strip() or texto_original.strip()
+            reporte_recortado = re.sub(r'\n\s*\n\s*\n+', '\n\n', reporte_recortado)
+            reporte_recortado = html.escape(html.unescape(reporte_recortado), quote=False)
+            if comando_origen in ["NOMBRE", "PARTIDADNI"]:
+                # Los números de 8 cifras (DNI) se copian con un toque
+                reporte_recortado = re.sub(r'(?<![\w/.-])(\d{8})(?!\w)', r'<code>\1</code>', reporte_recortado)
 
             try:
                 markup_botones = None
@@ -1448,11 +1623,11 @@ async def main():
                                 control_operaciones[op_encontrada]["con_botones"].add(origen_texto)
                             markup_botones.add(*fila_botones)
 
-                mensaje_html = f"📢 <b>Respuesta de [{origen_texto}]:</b>\n🏁 Placa/Partida: <code>{placa_detectada}</code>\n\n{reporte_recortado}"
+                mensaje_html = f"📢 <b>Respuesta de [{origen_texto}]:</b>\n{encabezado}\n\n{reporte_recortado}"
                 bot.send_message(chat_id_hugo, mensaje_html, parse_mode="HTML", reply_markup=markup_botones)
             except Exception as e:
                 print(f"⚠️ Respaldo por excepción de formato: {e}")
-                bot.send_message(chat_id_hugo, f"📢 Respuesta de [{origen_texto}]:\n🏁 Placa/Partida: {placa_detectada}\n\n{texto_original}")
+                bot.send_message(chat_id_hugo, f"📢 Respuesta de [{origen_texto}]:\n{re.sub("<[^>]+>", "", encabezado)}\n\n{texto_original}")
 
             # Si ofreció botones en /tive, se sigue esperando el PDF que se pida
             op_final = control_operaciones.get(op_encontrada)
@@ -1463,14 +1638,21 @@ async def main():
                 return
             verificar_y_marcar_respuesta(op_encontrada, motor_respuesta)
 
-    # Friurus puede editar su mensaje de "cargando" para poner ahí los datos
+    # El proveedor puede editar su mensaje de "cargando" para poner ahí el resultado
     @client.on(events.MessageEdited())
-    async def escuchador_ediciones_plat(event):
-        if not id_friurus or event.chat_id != id_friurus or not event.message.reply_to_msg_id:
+    async def escuchador_ediciones(event):
+        id_respondido = event.message.reply_to_msg_id
+        if not id_respondido:
             return
+        if id_friurus and event.chat_id == id_friurus: motor = "FRIURUS DATA"
+        elif id_franchesco and event.chat_id == id_franchesco: motor = "FRANCHESCO"
+        else: return
         for clave, op_data in list(control_operaciones.items()):
-            if op_data.get("friurus_pla_id") == event.message.reply_to_msg_id:
+            if motor == "FRIURUS DATA" and op_data.get("friurus_pla_id") == id_respondido:
                 procesar_plat_friurus(clave, op_data, event.message.message)
+                return
+            if op_data["origen"] == "PLACA" and id_respondido in op_data.get("ids_enviados", {}).get(motor, ()):
+                await procesar_respuesta_placa(clave, op_data, motor, event.message)
                 return
 
     print("🚀 Sistema multimotor iniciado y en escucha.")
