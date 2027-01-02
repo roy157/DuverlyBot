@@ -198,7 +198,7 @@ PALABRAS_SIN_TIVE = [
     "NO SE HAN ENCONTRADO", "NOT FOUND", "NO SE ENCONTRO", "NO SE ENCONTRARON", "NO ENCONTRAD",
     "NO SE HALLARON", "NO SE HALLO", "SIN RESULTADOS", "SIN REGISTROS", "SIN INFORMACI",
     "NO HAY RESULTADOS", "NO HAY REGISTROS", "NO HAY INFORMACI", "NO CUENTA CON", "NO TIENE TIVE",
-    "NO REGISTRA", "NO DISPONIBLE", "NO FUE EXITOSA", "NO EXISTE", "ERROR",
+    "NO REGISTRA", "NO DISPONIBLE", "NO FUE EXITOSA", "NO EXISTE", "ERROR", "REGISTRO VACI",
 ]
 
 SESSION_STRING = os.environ.get("SESSION_STRING", None)
@@ -511,6 +511,17 @@ def avisar_proveedores_sin_tive(op_data):
         bot.send_message(op_data["chat_id"], f"📢 <b>Proveedores sin TIVE</b>\n🏁 Placa: <code>{op_data['placa']}</code>\n\n" + "\n".join(lineas), parse_mode="HTML")
     except Exception as e:
         print(f"⚠️ No se pudo enviar el aviso de proveedores sin TIVE: {e}")
+
+def resumen_sin_resultado(texto):
+    """De un "no encontrado" de North Data deja solo la línea que lo dice
+    (ej. "📋 RESULTADO DE BÚSQUEDA ➟ registro vacio"), sin placa ni usuario."""
+    texto = unicodedata.normalize('NFC', normalizar_unicode(texto or ""))
+    lineas = [re.sub(r'[`*]|__', '', l).strip() for l in texto.split('\n')]
+    for buscadas in (["RESULTADO DE B"], PALABRAS_SIN_TIVE):
+        for linea in lineas:
+            if any(p in normalizar_unicode(linea).upper() for p in buscadas):
+                return html.escape(linea)
+    return "❌ No se encontró información."
 
 def registrar_sin_tive(clave_operacion, motor):
     """El proveedor dijo que no hay TIVE: se avisa y se cierra su parte."""
@@ -1402,14 +1413,13 @@ async def main():
                 return
 
             if origen_texto == "NORTH DATA" and comando_origen in ["RQ", "BOLETA"]:
-                palabras_error_np = ["SIN RESULTADOS", "NO SE HAN ENCONTRADO DATOS", "NOT FOUND DATA", "NO SE ENCONTRÓ", "NO SE ENCONTRO", "NO SE HALLARON", "ERROR", "NO EXISTE", "NO CUENTA CON TIVE"]
-                if any(err in caption_normalizada for err in palabras_error_np):
+                if any(err in caption_normalizada for err in PALABRAS_SIN_TIVE):
                     msg_carga = control_operaciones[op_encontrada].get("msg_carga")
                     if msg_carga:
                         try: bot.delete_message(msg_carga.chat.id, msg_carga.message_id)
                         except Exception: pass
 
-                    reporte_np = caption_proveedor.strip() or "⚠️ Sin resultados."
+                    reporte_np = resumen_sin_resultado(caption_proveedor)
                     bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n{encabezado}\n\n{reporte_np}", parse_mode="HTML")
                     verificar_y_marcar_respuesta(op_encontrada, origen_texto)
                 return
@@ -1522,19 +1532,8 @@ async def main():
                         registrar_sin_tive(op_encontrada, origen_texto)
                     return
 
-                es_error_north = any(err in texto_grupo for err in ["NO SE HAN ENCONTRADO DATOS", "NOT FOUND DATA", "NO SE ENCONTRÓ", "NO SE ENCONTRO", "NO SE HALLARON", "SIN RESULTADOS", "ERROR", "NO EXISTE", "NO CUENTA CON TIVE"])
-                if es_error_north:
-                    texto_original = normalizar_unicode(event.message.text)
-                    reporte_recortado = "⚠️ Sin resultados o no cuenta con TIVE."
-                    if "NO CUENTA CON TIVE" in texto_original.upper():
-                        for linea in texto_original.split('\n'):
-                            if "NO CUENTA CON TIVE" in linea.upper():
-                                reporte_recortado = linea.strip()
-                                break
-                    else:
-                        lineas = [l for l in texto_original.split('\n') if "CONSULTADO POR" not in l.upper() and "CREDITOS" not in l.upper()]
-                        reporte_recortado = "\n".join(lineas).strip() or texto_original.strip()
-
+                if any(err in texto_grupo for err in PALABRAS_SIN_TIVE):
+                    reporte_recortado = resumen_sin_resultado(event.message.message)
                     bot.send_message(chat_id_hugo, f"📢 <b>Respuesta de [{origen_texto}]:</b>\n{encabezado}\n\n{reporte_recortado}", parse_mode="HTML")
 
                     verificar_y_marcar_respuesta(op_encontrada, origen_texto)
